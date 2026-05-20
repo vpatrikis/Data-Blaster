@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 import unittest
@@ -7,7 +8,11 @@ from typing import Optional
 from datablaster import (
     compare_profiles,
     profile_csv,
+    profile_json_lines,
     profile_pandas_dataframe,
+    profile_records,
+    profile_sqlite_query,
+    profile_sqlite_table,
     profile_spark_dataframe,
     write_json_report,
     write_output,
@@ -266,6 +271,77 @@ class DataFrameApiTests(unittest.TestCase):
         self.assertEqual(profile.row_count, 4)
         self.assertEqual(profile.columns[0].inferred_type, "text")
         self.assertEqual(profile.columns[0].unique, 2)
+
+
+class GeneralDataApiTests(unittest.TestCase):
+    def test_profiles_generic_record_sequences(self) -> None:
+        records = [
+            {"id": 1, "name": "Alice"},
+            {"name": "Alice", "active": True},
+            {"id": 2, "active": False},
+        ]
+
+        profile = profile_records(records, path="<records>")
+
+        self.assertEqual(profile.path, "<records>")
+        self.assertEqual(profile.row_count, 3)
+        self.assertEqual([column.name for column in profile.columns], ["id", "name", "active"])
+        self.assertEqual([column.inferred_type for column in profile.columns], ["integer", "text", "boolean"])
+        self.assertEqual(profile.columns[2].blank, 1)
+        self.assertEqual(profile.columns[2].unique, 2)
+
+    def test_profiles_json_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            jsonl_path = Path(temp_dir) / "sample.jsonl"
+            jsonl_path.write_text(
+                '{"name": "Alice", "score": 1}\n\n{"name": "Bob", "score": 2}\n',
+                encoding="utf-8",
+            )
+
+            profile = profile_json_lines(jsonl_path)
+
+            self.assertEqual(profile.path, str(jsonl_path))
+            self.assertEqual(profile.row_count, 2)
+            self.assertEqual([column.name for column in profile.columns], ["name", "score"])
+            self.assertEqual([column.inferred_type for column in profile.columns], ["text", "integer"])
+
+
+class SqliteApiTests(unittest.TestCase):
+    def test_profiles_sqlite_query_results(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "sample.db"
+            with sqlite3.connect(database_path) as connection:
+                connection.execute("CREATE TABLE customers (id INTEGER, name TEXT, active INTEGER)")
+                connection.executemany(
+                    "INSERT INTO customers VALUES (?, ?, ?)",
+                    [(1, "Alice", 1), (2, "Bob", 2), (2, "Bob", 2)],
+                )
+                connection.commit()
+
+            profile = profile_sqlite_query(database_path, "SELECT id, name, active FROM customers")
+
+            self.assertEqual(profile.path, f"sqlite:///{database_path}")
+            self.assertEqual(profile.row_count, 3)
+            self.assertEqual([column.name for column in profile.columns], ["id", "name", "active"])
+            self.assertEqual([column.inferred_type for column in profile.columns], ["integer", "text", "integer"])
+            self.assertEqual(profile.columns[2].unique, 2)
+            self.assertIn("duplicate_rows", [issue["code"] for issue in profile.validation_issues])
+
+    def test_profiles_sqlite_table(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "sample.db"
+            with sqlite3.connect(database_path) as connection:
+                connection.execute("CREATE TABLE events (name TEXT, score REAL)")
+                connection.executemany(
+                    "INSERT INTO events VALUES (?, ?)",
+                    [("Alpha", 1.5), ("Beta", 2.75)],
+                )
+                connection.commit()
+
+            profile = profile_sqlite_table(database_path, "events")
+
+            self.assertEqual(profile.row_count, 2)
+            self.assertEqual([column.inferred_type for column in profile.columns], ["text", "float"])
 
 
 if __name__ == "__main__":

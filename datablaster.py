@@ -14,10 +14,11 @@ import csv
 import json
 import re
 import sys
+import sqlite3
 from datetime import date, datetime
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Iterable, TextIO
 
 try:
     import pandas as pd
@@ -69,18 +70,33 @@ class DatasetProfile:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Profile a CSV file and write a JSON summary.",
+        description="Profile tabular data and write a JSON summary.",
     )
     parser.add_argument(
         "file",
+        nargs="?",
         type=Path,
-        help="CSV input file to profile.",
+        help="CSV or JSONL input file to profile.",
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
         help="Write output to a file instead of stdout.",
+    )
+    parser.add_argument(
+        "--sqlite-db",
+        type=Path,
+        help="Profile rows returned by a SQLite query.",
+    )
+    sqlite_query_group = parser.add_mutually_exclusive_group()
+    sqlite_query_group.add_argument(
+        "--query",
+        help="SQL query to run against the SQLite database.",
+    )
+    sqlite_query_group.add_argument(
+        "--table",
+        help="Table name to profile with SELECT * FROM table.",
     )
     parser.add_argument(
         "--compare-to",
@@ -117,6 +133,13 @@ def _profile_row_values(
         samples = sample_values[name]
         if len(samples) < sample_size and text not in samples:
             samples.append(text)
+
+
+def _coerce_text(value: Any) -> str:
+    if value is None:
+        return ""
+
+    return str(value)
 
 
 def _build_missing_value_issue(column: ColumnProfile) -> dict[str, Any] | None:
@@ -224,34 +247,35 @@ def _count_duplicate_rows(rows: list[tuple[str, ...]]) -> int:
     return duplicate_row_count
 
 
-def profile_csv(path: Path, *, sample_size: int = 3) -> DatasetProfile:
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
-        reader = csv.DictReader(handle)
-        field_names = list(reader.fieldnames or [])
+def _profile_tabular_rows(
+    rows: Iterable[dict[str, Any]],
+    field_names: list[str],
+    *,
+    path: str,
+    sample_size: int,
+) -> DatasetProfile:
+    seen_values: dict[str, set[str]] = {name: set() for name in field_names}
+    observed_values: dict[str, list[str]] = {name: [] for name in field_names}
+    sample_values: dict[str, list[str]] = {name: [] for name in field_names}
+    non_null_counts: dict[str, int] = {name: 0 for name in field_names}
+    blank_counts: dict[str, int] = {name: 0 for name in field_names}
+    row_signatures: list[tuple[str, ...]] = []
+    row_count = 0
 
-        if not field_names:
-            return DatasetProfile(path=str(path), row_count=0, columns=[])
-
-        seen_values: dict[str, set[str]] = {name: set() for name in field_names}
-        observed_values: dict[str, list[str]] = {name: [] for name in field_names}
-        sample_values: dict[str, list[str]] = {name: [] for name in field_names}
-        non_null_counts: dict[str, int] = {name: 0 for name in field_names}
-        blank_counts: dict[str, int] = {name: 0 for name in field_names}
-        row_signatures: list[tuple[str, ...]] = []
-        row_count = 0
-        for row in reader:
-            row_count += 1
-            row_signatures.append(_row_signature(field_names, row))
-            _profile_row_values(
-                row,
-                field_names,
-                seen_values,
-                observed_values,
-                sample_values,
-                non_null_counts,
-                blank_counts,
-                sample_size,
-            )
+    for row in rows:
+        normalized_row = {name: _coerce_text(row.get(name)) for name in field_names}
+        row_count += 1
+        row_signatures.append(_row_signature(field_names, normalized_row))
+        _profile_row_values(
+            normalized_row,
+            field_names,
+            seen_values,
+            observed_values,
+            sample_values,
+            non_null_counts,
+            blank_counts,
+            sample_size,
+        )
 
     columns = [
         ColumnProfile(
@@ -268,11 +292,96 @@ def profile_csv(path: Path, *, sample_size: int = 3) -> DatasetProfile:
         issue
         for issue in (
             *(_build_missing_value_issue(column) for column in columns),
-            _build_duplicate_row_issue(_count_duplicate_rows(row_signatures), str(path)),
+            _build_duplicate_row_issue(_count_duplicate_rows(row_signatures), path),
         )
         if issue is not None
     ]
-    return DatasetProfile(path=str(path), row_count=row_count, columns=columns, validation_issues=validation_issues)
+
+    return DatasetProfile(path=path, row_count=row_count, columns=columns, validation_issues=validation_issues)
+
+
+def profile_csv(path: Path, *, sample_size: int = 3) -> DatasetProfile:
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+        reader = csv.DictReader(handle)
+        field_names = list(reader.fieldnames or [])
+
+        if not field_names:
+            return DatasetProfile(path=str(path), row_count=0, columns=[])
+
+        return _profile_tabular_rows(reader, field_names, path=str(path), sample_size=sample_size)
+
+
+def profile_records(
+    records: Iterable[dict[str, Any]],
+    *,
+    path: str = "<records>",
+    field_names: list[str] | None = None,
+    sample_size: int = 3,
+) -> DatasetProfile:
+    materialized_records = [dict(record) for record in records]
+    if field_names is None:
+        field_names = []
+        seen_fields: set[str] = set()
+        for record in materialized_records:
+            for name in record:
+                text_name = str(name)
+                if text_name not in seen_fields:
+                    seen_fields.add(text_name)
+                    field_names.append(text_name)
+
+    if not field_names:
+        return DatasetProfile(path=path, row_count=len(materialized_records), columns=[])
+
+    normalized_records = [
+        {str(name): record.get(name) for name in field_names}
+        for record in materialized_records
+    ]
+    return _profile_tabular_rows(normalized_records, field_names, path=path, sample_size=sample_size)
+
+
+def profile_json_lines(path: Path, *, sample_size: int = 3) -> DatasetProfile:
+    records: list[dict[str, Any]] = []
+
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            payload = json.loads(line)
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"Line {line_number} in {path} is not a JSON object")
+
+            records.append(payload)
+
+    return profile_records(records, path=str(path), sample_size=sample_size)
+
+
+def profile_sqlite_query(database: Path, query: str, *, sample_size: int = 3) -> DatasetProfile:
+    with sqlite3.connect(database) as connection:
+        cursor = connection.execute(query)
+        rows = cursor.fetchall()
+        field_names = [
+            description[0] if description and description[0] else f"column_{index + 1}"
+            for index, description in enumerate(cursor.description or [])
+        ]
+
+    records = [
+        {field_names[index]: row[index] for index in range(len(field_names))}
+        for row in rows
+    ]
+    return profile_records(records, path=f"sqlite:///{database}", field_names=field_names, sample_size=sample_size)
+
+
+def profile_sqlite_table(database: Path, table: str, *, sample_size: int = 3) -> DatasetProfile:
+    return profile_sqlite_query(database, f'SELECT * FROM "{table}"', sample_size=sample_size)
+
+
+def profile_source(source: Path, *, sample_size: int = 3) -> DatasetProfile:
+    if source.suffix.lower() in {".jsonl", ".ndjson"}:
+        return profile_json_lines(source, sample_size=sample_size)
+
+    return profile_csv(source, sample_size=sample_size)
 
 
 def profile_pandas_dataframe(dataframe: Any) -> DatasetProfile:
@@ -423,10 +532,20 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    profile = profile_csv(args.file)
+    if args.sqlite_db:
+        if args.query:
+            profile = profile_sqlite_query(args.sqlite_db, args.query)
+        elif args.table:
+            profile = profile_sqlite_table(args.sqlite_db, args.table)
+        else:
+            parser.error("--sqlite-db requires --query or --table")
+    elif args.file is not None:
+        profile = profile_source(args.file)
+    else:
+        parser.error("provide a file path or --sqlite-db")
 
     if args.compare_to:
-        baseline = profile_csv(args.compare_to)
+        baseline = profile_source(args.compare_to)
         payload: dict[str, Any] = compare_profiles(profile, baseline)
         writer = write_json_report
     else:
