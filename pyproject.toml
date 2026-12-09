@@ -1,21 +1,31 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dedupe-cli"
+name = "data-blaster"
 version = "0.1.0"
-description = "A small CLI toolkit for deduping text and profiling CSV data"
+description = "Lightweight data profiling and schema drift detection"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Vassili Patrikis" }]
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["data-quality", "data-profiling", "schema-drift", "csv", "jsonl"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
 ]
+
+[project.urls]
+Homepage = "https://github.com/vpatrikis/Data-Blaster"
+Repository = "https://github.com/vpatrikis/Data-Blaster"
+Issues = "https://github.com/vpatrikis/Data-Blaster/issues"
+
+[project.optional-dependencies]
+pandas = ["pandas>=1.5"]
+spark = ["pyspark>=3.5", "pandas>=1.5"]
 
 [project.scripts]
 dedupe = "dedupe:main"
