@@ -1,12 +1,16 @@
 import json
+import importlib.util
 import sqlite3
 import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import unittest
 from typing import Optional
 
 from datablaster import (
     compare_profiles,
+    main,
     profile_csv,
     profile_json_lines,
     profile_pandas_dataframe,
@@ -33,10 +37,13 @@ class FakeSeries:
         self.str = FakeSeriesStrAccessor([value or "" for value in values])
 
     def notna(self) -> "FakeSeriesMask":
-        return FakeSeriesMask([value is not None and value != "" for value in self._values])
+        return FakeSeriesMask([value is not None for value in self._values])
+
+    def isna(self) -> "FakeSeriesMask":
+        return FakeSeriesMask([value is None for value in self._values])
 
     def astype(self, _type: object) -> "FakeSeries":
-        return FakeSeries(["" if value is None else str(value) for value in self._values])
+        return FakeSeries([str(value) for value in self._values])
 
     def dropna(self) -> "FakeSeries":
         return FakeSeries([value for value in self._values if value is not None and value != ""])
@@ -234,6 +241,76 @@ class CompareProfilesTests(unittest.TestCase):
             self.assertEqual(payload["summary"]["changed_column_count"], 1)
 
 
+class CliQualityGateTests(unittest.TestCase):
+    def test_quality_limits_fail_and_still_write_the_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "sample.csv"
+            report_path = Path(temp_dir) / "report.json"
+            csv_path.write_text(
+                "id,name\n1,Ada\n1,Ada\n,Grace\n",
+                encoding="utf-8",
+            )
+            stdout = StringIO()
+            stderr = StringIO()
+
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                result = main(
+                    [
+                        str(csv_path),
+                        "--max-missing-values",
+                        "0",
+                        "--max-duplicate-rows",
+                        "0",
+                        "--output",
+                        str(report_path),
+                    ]
+                )
+
+            self.assertEqual(result, 1)
+            self.assertIn("missing values: 1 exceeds maximum 0", stderr.getvalue())
+            self.assertIn("duplicate rows: 1 exceeds maximum 0", stderr.getvalue())
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["row_count"], 3)
+
+    def test_quality_limits_check_schema_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            current_path = Path(temp_dir) / "current.csv"
+            baseline_path = Path(temp_dir) / "baseline.csv"
+            current_path.write_text("id,value,added\n1,not-number,x\n", encoding="utf-8")
+            baseline_path.write_text("id,value,removed\n1,10,y\n", encoding="utf-8")
+            stderr = StringIO()
+
+            with redirect_stdout(StringIO()), redirect_stderr(stderr):
+                result = main(
+                    [
+                        str(current_path),
+                        "--compare-to",
+                        str(baseline_path),
+                        "--max-type-changes",
+                        "0",
+                        "--max-added-columns",
+                        "0",
+                        "--max-removed-columns",
+                        "0",
+                    ]
+                )
+
+            self.assertEqual(result, 1)
+            self.assertIn("type changes: 1 exceeds maximum 0", stderr.getvalue())
+            self.assertIn("added columns: 1 exceeds maximum 0", stderr.getvalue())
+            self.assertIn("removed columns: 1 exceeds maximum 0", stderr.getvalue())
+
+    def test_quality_issues_do_not_fail_without_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "sample.csv"
+            csv_path.write_text("id\n\n1\n", encoding="utf-8")
+
+            with redirect_stdout(StringIO()):
+                result = main([str(csv_path)])
+
+            self.assertEqual(result, 0)
+
+
 class DataFrameApiTests(unittest.TestCase):
     def test_profiles_pandas_style_dataframe(self) -> None:
         frame = FakePandasFrame(
@@ -290,6 +367,25 @@ class GeneralDataApiTests(unittest.TestCase):
         self.assertEqual(profile.columns[2].blank, 1)
         self.assertEqual(profile.columns[2].unique, 2)
 
+    def test_discovers_fields_incrementally_and_counts_duplicate_rows(self) -> None:
+        records = iter(
+            [
+                {"id": 1},
+                {"id": 1, "status": "new"},
+                {"id": 1},
+            ]
+        )
+
+        profile = profile_records(records)
+
+        self.assertEqual(profile.row_count, 3)
+        self.assertEqual([column.name for column in profile.columns], ["id", "status"])
+        self.assertEqual(profile.columns[1].blank, 2)
+        duplicate_issue = next(
+            issue for issue in profile.validation_issues if issue["code"] == "duplicate_rows"
+        )
+        self.assertEqual(duplicate_issue["count"], 1)
+
     def test_profiles_json_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             jsonl_path = Path(temp_dir) / "sample.jsonl"
@@ -342,6 +438,34 @@ class SqliteApiTests(unittest.TestCase):
 
             self.assertEqual(profile.row_count, 2)
             self.assertEqual([column.inferred_type for column in profile.columns], ["text", "float"])
+
+    def test_profiles_table_names_containing_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "sample.db"
+            with sqlite3.connect(database_path) as connection:
+                connection.execute('CREATE TABLE "odd""name" (value TEXT)')
+                connection.execute('INSERT INTO "odd""name" VALUES ("works")')
+
+            profile = profile_sqlite_table(database_path, 'odd"name')
+
+            self.assertEqual(profile.row_count, 1)
+            self.assertEqual(profile.columns[0].name, "value")
+            self.assertEqual(profile.columns[0].sample_values, ["works"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("pandas"), "pandas is an optional dependency")
+class PandasIntegrationTests(unittest.TestCase):
+    def test_profiles_real_pandas_dataframe(self) -> None:
+        import pandas as pd
+
+        profile = profile_pandas_dataframe(
+            pd.DataFrame({"id": [1, 2, 1], "name": ["Ada", None, "Ada"]})
+        )
+
+        self.assertEqual(profile.row_count, 3)
+        self.assertEqual([column.inferred_type for column in profile.columns], ["integer", "text"])
+        self.assertIn("missing_values", [issue["code"] for issue in profile.validation_issues])
+        self.assertIn("duplicate_rows", [issue["code"] for issue in profile.validation_issues])
 
 
 if __name__ == "__main__":

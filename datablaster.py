@@ -13,18 +13,12 @@ import argparse
 import csv
 import json
 import re
-import sys
 import sqlite3
+import sys
 from datetime import date, datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, TextIO
-
-try:
-    import pandas as pd
-except ImportError:  # pragma: no cover - optional dependency
-    pd = None
-
 
 _BOOLEAN_VALUES = {"true", "false", "yes", "no", "y", "n", "1", "0"}
 _INTEGER_PATTERN = re.compile(r"^[+-]?\d+$")
@@ -103,36 +97,42 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Compare the input file to a baseline CSV and write a drift report.",
     )
+    parser.add_argument(
+        "--max-missing-values",
+        type=_non_negative_int,
+        help="Fail if the current dataset has more missing values than this limit.",
+    )
+    parser.add_argument(
+        "--max-duplicate-rows",
+        type=_non_negative_int,
+        help="Fail if the current dataset has more duplicate rows than this limit.",
+    )
+    parser.add_argument(
+        "--max-type-changes",
+        type=_non_negative_int,
+        help="Fail if comparison finds more changed column types than this limit.",
+    )
+    parser.add_argument(
+        "--max-added-columns",
+        type=_non_negative_int,
+        help="Fail if comparison finds more added columns than this limit.",
+    )
+    parser.add_argument(
+        "--max-removed-columns",
+        type=_non_negative_int,
+        help="Fail if comparison finds more removed columns than this limit.",
+    )
     return parser
 
 
-def _profile_row_values(
-    row: dict[str, str | None],
-    field_names: list[str],
-    seen_values: dict[str, set[str]],
-    observed_values: dict[str, list[str]],
-    sample_values: dict[str, list[str]],
-    non_null_counts: dict[str, int],
-    blank_counts: dict[str, int],
-    sample_size: int,
-) -> None:
-    for name in field_names:
-        text = row.get(name) or ""
-
-        if text.strip() == "":
-            blank_counts[name] += 1
-            continue
-
-        non_null_counts[name] += 1
-
-        if text not in seen_values[name]:
-            seen_values[name].add(text)
-
-        observed_values[name].append(text)
-
-        samples = sample_values[name]
-        if len(samples) < sample_size and text not in samples:
-            samples.append(text)
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return parsed
 
 
 def _coerce_text(value: Any) -> str:
@@ -230,10 +230,6 @@ def infer_column_type(values: list[str]) -> str:
     return "text"
 
 
-def _row_signature(field_names: list[str], row: dict[str, str | None]) -> tuple[str, ...]:
-    return tuple((row.get(name) or "").strip() for name in field_names)
-
-
 def _count_duplicate_rows(rows: list[tuple[str, ...]]) -> int:
     seen_rows: set[tuple[str, ...]] = set()
     duplicate_row_count = 0
@@ -247,6 +243,90 @@ def _count_duplicate_rows(rows: list[tuple[str, ...]]) -> int:
     return duplicate_row_count
 
 
+class _TabularProfiler:
+    def __init__(
+        self,
+        field_names: list[str] | None,
+        *,
+        path: str,
+        sample_size: int,
+        discover_fields: bool = False,
+    ) -> None:
+        self.field_names = list(field_names or [])
+        self.path = path
+        self.sample_size = sample_size
+        self.discover_fields = discover_fields
+        self.seen_values: dict[str, set[str]] = {name: set() for name in self.field_names}
+        self.sample_values: dict[str, list[str]] = {name: [] for name in self.field_names}
+        self.non_null_counts: dict[str, int] = {name: 0 for name in self.field_names}
+        self.blank_counts: dict[str, int] = {name: 0 for name in self.field_names}
+        self.seen_rows: set[tuple[str, ...]] = set()
+        self.duplicate_row_count = 0
+        self.row_count = 0
+
+    def add(self, row: dict[str, Any]) -> None:
+        normalized_row = {str(name): _coerce_text(value) for name, value in row.items()}
+
+        if self.discover_fields:
+            for name in normalized_row:
+                if name not in self.seen_values:
+                    self.field_names.append(name)
+                    self.seen_rows = {signature + ("",) for signature in self.seen_rows}
+                    self.seen_values[name] = set()
+                    self.sample_values[name] = []
+                    self.non_null_counts[name] = 0
+                    self.blank_counts[name] = self.row_count
+
+        signature = tuple(normalized_row.get(name, "").strip() for name in self.field_names)
+        if signature in self.seen_rows:
+            self.duplicate_row_count += 1
+        else:
+            self.seen_rows.add(signature)
+
+        for name in self.field_names:
+            text = normalized_row.get(name, "")
+            if text.strip() == "":
+                self.blank_counts[name] += 1
+                continue
+
+            self.non_null_counts[name] += 1
+            self.seen_values[name].add(text)
+            samples = self.sample_values[name]
+            if len(samples) < self.sample_size and text not in samples:
+                samples.append(text)
+
+        self.row_count += 1
+
+    def finish(self) -> DatasetProfile:
+        columns = [
+            ColumnProfile(
+                name=name,
+                inferred_type=infer_column_type(list(self.seen_values[name])),
+                non_null=self.non_null_counts[name],
+                blank=self.blank_counts[name],
+                unique=len(self.seen_values[name]),
+                sample_values=self.sample_values[name],
+            )
+            for name in self.field_names
+        ]
+        validation_issues = []
+        if self.field_names:
+            validation_issues = [
+                issue
+                for issue in (
+                    *(_build_missing_value_issue(column) for column in columns),
+                    _build_duplicate_row_issue(self.duplicate_row_count, self.path),
+                )
+                if issue is not None
+            ]
+        return DatasetProfile(
+            path=self.path,
+            row_count=self.row_count,
+            columns=columns,
+            validation_issues=validation_issues,
+        )
+
+
 def _profile_tabular_rows(
     rows: Iterable[dict[str, Any]],
     field_names: list[str],
@@ -254,50 +334,10 @@ def _profile_tabular_rows(
     path: str,
     sample_size: int,
 ) -> DatasetProfile:
-    seen_values: dict[str, set[str]] = {name: set() for name in field_names}
-    observed_values: dict[str, list[str]] = {name: [] for name in field_names}
-    sample_values: dict[str, list[str]] = {name: [] for name in field_names}
-    non_null_counts: dict[str, int] = {name: 0 for name in field_names}
-    blank_counts: dict[str, int] = {name: 0 for name in field_names}
-    row_signatures: list[tuple[str, ...]] = []
-    row_count = 0
-
+    profiler = _TabularProfiler(field_names, path=path, sample_size=sample_size)
     for row in rows:
-        normalized_row = {name: _coerce_text(row.get(name)) for name in field_names}
-        row_count += 1
-        row_signatures.append(_row_signature(field_names, normalized_row))
-        _profile_row_values(
-            normalized_row,
-            field_names,
-            seen_values,
-            observed_values,
-            sample_values,
-            non_null_counts,
-            blank_counts,
-            sample_size,
-        )
-
-    columns = [
-        ColumnProfile(
-            name=name,
-            inferred_type=infer_column_type(observed_values[name]),
-            non_null=non_null_counts[name],
-            blank=blank_counts[name],
-            unique=len(seen_values[name]),
-            sample_values=sample_values[name],
-        )
-        for name in field_names
-    ]
-    validation_issues = [
-        issue
-        for issue in (
-            *(_build_missing_value_issue(column) for column in columns),
-            _build_duplicate_row_issue(_count_duplicate_rows(row_signatures), path),
-        )
-        if issue is not None
-    ]
-
-    return DatasetProfile(path=path, row_count=row_count, columns=columns, validation_issues=validation_issues)
+        profiler.add(row)
+    return profiler.finish()
 
 
 def profile_csv(path: Path, *, sample_size: int = 3) -> DatasetProfile:
@@ -318,63 +358,55 @@ def profile_records(
     field_names: list[str] | None = None,
     sample_size: int = 3,
 ) -> DatasetProfile:
-    materialized_records = [dict(record) for record in records]
-    if field_names is None:
-        field_names = []
-        seen_fields: set[str] = set()
-        for record in materialized_records:
-            for name in record:
-                text_name = str(name)
-                if text_name not in seen_fields:
-                    seen_fields.add(text_name)
-                    field_names.append(text_name)
-
-    if not field_names:
-        return DatasetProfile(path=path, row_count=len(materialized_records), columns=[])
-
-    normalized_records = [
-        {str(name): record.get(name) for name in field_names}
-        for record in materialized_records
-    ]
-    return _profile_tabular_rows(normalized_records, field_names, path=path, sample_size=sample_size)
+    profiler = _TabularProfiler(
+        field_names,
+        path=path,
+        sample_size=sample_size,
+        discover_fields=field_names is None,
+    )
+    for record in records:
+        profiler.add(record)
+    return profiler.finish()
 
 
 def profile_json_lines(path: Path, *, sample_size: int = 3) -> DatasetProfile:
-    records: list[dict[str, Any]] = []
+    def read_records() -> Iterable[dict[str, Any]]:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line_number, raw_line in enumerate(handle, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
 
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line_number, raw_line in enumerate(handle, start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
+                payload = json.loads(line)
+                if not isinstance(payload, dict):
+                    raise RuntimeError(f"Line {line_number} in {path} is not a JSON object")
+                yield payload
 
-            payload = json.loads(line)
-            if not isinstance(payload, dict):
-                raise RuntimeError(f"Line {line_number} in {path} is not a JSON object")
-
-            records.append(payload)
-
-    return profile_records(records, path=str(path), sample_size=sample_size)
+    return profile_records(read_records(), path=str(path), sample_size=sample_size)
 
 
 def profile_sqlite_query(database: Path, query: str, *, sample_size: int = 3) -> DatasetProfile:
     with sqlite3.connect(database) as connection:
         cursor = connection.execute(query)
-        rows = cursor.fetchall()
         field_names = [
             description[0] if description and description[0] else f"column_{index + 1}"
             for index, description in enumerate(cursor.description or [])
         ]
-
-    records = [
-        {field_names[index]: row[index] for index in range(len(field_names))}
-        for row in rows
-    ]
-    return profile_records(records, path=f"sqlite:///{database}", field_names=field_names, sample_size=sample_size)
+        profiler = _TabularProfiler(
+            field_names,
+            path=f"sqlite:///{database}",
+            sample_size=sample_size,
+        )
+        for row in cursor:
+            profiler.add(
+                {field_names[index]: row[index] for index in range(len(field_names))}
+            )
+        return profiler.finish()
 
 
 def profile_sqlite_table(database: Path, table: str, *, sample_size: int = 3) -> DatasetProfile:
-    return profile_sqlite_query(database, f'SELECT * FROM "{table}"', sample_size=sample_size)
+    quoted_table = table.replace('"', '""')
+    return profile_sqlite_query(database, f'SELECT * FROM "{quoted_table}"', sample_size=sample_size)
 
 
 def profile_source(source: Path, *, sample_size: int = 3) -> DatasetProfile:
@@ -478,8 +510,10 @@ def _profile_dataframe_like(dataframe: Any, *, path: str) -> DatasetProfile:
     column_values: dict[str, list[str]] = {}
     for name in ordered_column_names:
         series = dataframe[name]
-        non_null = int(series.notna().sum())
-        blank = int((series.astype(str).str.strip() == "").sum())
+        missing = int(series.isna().sum())
+        blank_strings = int((series.astype(str).str.strip() == "").sum())
+        non_null = int(series.notna().sum()) - blank_strings
+        blank = missing + blank_strings
         observed_values = [str(value) for value in series.dropna().astype(str).tolist() if str(value).strip()]
         column_values[name] = ["" if value is None else str(value) for value in series.tolist()]
         unique = int(len(set(observed_values)))
@@ -528,9 +562,54 @@ def write_json_report(report: dict[str, Any], handle: TextIO) -> None:
     handle.write("\n")
 
 
-def main() -> int:
+def _quality_gate_failures(
+    report: dict[str, Any],
+    limits: dict[str, int | None],
+) -> list[str]:
+    issues = report.get("validation_issues", [])
+    schema_drift = report.get("schema_drift", {})
+    summary = report.get("summary", {})
+    observed = {
+        "max_missing_values": sum(
+            issue.get("count", 0)
+            for issue in issues
+            if issue.get("code") == "missing_values"
+        ),
+        "max_duplicate_rows": sum(
+            issue.get("count", 0)
+            for issue in issues
+            if issue.get("code") == "duplicate_rows"
+        ),
+        "max_type_changes": summary.get("type_changed_column_count", 0),
+        "max_added_columns": len(schema_drift.get("added_columns", [])),
+        "max_removed_columns": len(schema_drift.get("removed_columns", [])),
+    }
+    labels = {
+        "max_missing_values": "missing values",
+        "max_duplicate_rows": "duplicate rows",
+        "max_type_changes": "type changes",
+        "max_added_columns": "added columns",
+        "max_removed_columns": "removed columns",
+    }
+    return [
+        f"{labels[name]}: {observed[name]} exceeds maximum {limit}"
+        for name, limit in limits.items()
+        if limit is not None and observed[name] > limit
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    compare_only_limits = (
+        "max_type_changes",
+        "max_added_columns",
+        "max_removed_columns",
+    )
+    if args.compare_to is None:
+        for name in compare_only_limits:
+            if getattr(args, name) is not None:
+                parser.error(f"--{name.replace('_', '-')} requires --compare-to")
 
     if args.sqlite_db:
         if args.query:
@@ -557,6 +636,19 @@ def main() -> int:
             writer(payload, handle)
     else:
         writer(payload, sys.stdout)
+
+    report = payload.to_dict() if isinstance(payload, DatasetProfile) else payload
+    limits = {
+        "max_missing_values": args.max_missing_values,
+        "max_duplicate_rows": args.max_duplicate_rows,
+        "max_type_changes": args.max_type_changes,
+        "max_added_columns": args.max_added_columns,
+        "max_removed_columns": args.max_removed_columns,
+    }
+    failures = _quality_gate_failures(report, limits)
+    if failures:
+        print("Quality gate failed: " + "; ".join(failures), file=sys.stderr)
+        return 1
 
     return 0
 
